@@ -1,0 +1,684 @@
+from __future__ import annotations
+
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from tkinter import BOTH, END, LEFT, RIGHT, VERTICAL, filedialog, messagebox
+import tkinter as tk
+from tkinter import ttk
+
+
+APP_NAME = "Lesson Video Splitter"
+INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+TIME_PATTERN = r"(?P<time>\d{1,3}:\d{1,2}:\d{1,2}(?:[.,]\d{1,3})?|\d{1,3}:\d{1,2}(?:[.,]\d{1,3})?)"
+LINE_TIMESTAMP_RE = re.compile(
+    rf"^\s*{TIME_PATTERN}\s*(?:-|\u2013|\u2014|:)\s*(?P<title>.+?)\s*$"
+)
+GLOBAL_TIMESTAMP_RE = re.compile(
+    rf"{TIME_PATTERN}\s*(?:-|\u2013|\u2014|:)\s*(?P<title>.*?)(?=(?:\s+"
+    rf"\d{{1,3}}:\d{{1,2}}(?::\d{{1,2}})?(?:[.,]\d{{1,3}})?\s*(?:-|\u2013|\u2014|:))|\Z)",
+    re.DOTALL,
+)
+RESERVED_WINDOWS_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+@dataclass(frozen=True)
+class TimestampEntry:
+    start_text: str
+    start_seconds: float
+    title: str
+
+
+@dataclass(frozen=True)
+class ClipPlan:
+    number: int
+    start_text: str
+    end_text: str
+    start_seconds: float
+    duration_seconds: float | None
+    title: str
+    output_path: Path
+
+
+class TimestampParseError(ValueError):
+    pass
+
+
+def parse_timecode(time_text: str) -> float:
+    cleaned = time_text.strip().replace(",", ".")
+    pieces = cleaned.split(":")
+    if len(pieces) == 3:
+        hours_text, minutes_text, seconds_text = pieces
+    elif len(pieces) == 2:
+        hours_text = "0"
+        minutes_text, seconds_text = pieces
+    else:
+        raise TimestampParseError(f"Invalid timestamp: {time_text}")
+
+    try:
+        hours = int(hours_text)
+        minutes = int(minutes_text)
+        seconds = float(seconds_text)
+    except ValueError as exc:
+        raise TimestampParseError(f"Invalid timestamp: {time_text}") from exc
+
+    if hours < 0 or minutes < 0 or seconds < 0 or minutes >= 60 or seconds >= 60:
+        raise TimestampParseError(f"Invalid timestamp: {time_text}")
+
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def format_timecode(seconds: float) -> str:
+    total_ms = int(round(seconds * 1000))
+    hours, remainder = divmod(total_ms, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    whole_seconds, milliseconds = divmod(remainder, 1000)
+    if milliseconds:
+        return f"{hours:02}:{minutes:02}:{whole_seconds:02}.{milliseconds:03}"
+    return f"{hours:02}:{minutes:02}:{whole_seconds:02}"
+
+
+def normalize_title(title: str) -> str:
+    return re.sub(r"\s+", " ", title).strip()
+
+
+def sanitize_filename_part(title: str, max_length: int = 140) -> str:
+    cleaned = normalize_title(title)
+    cleaned = INVALID_FILENAME_CHARS.sub(" - ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = re.sub(r"\s+-\s+", " - ", cleaned)
+    cleaned = cleaned.strip(" .")
+
+    if not cleaned:
+        cleaned = "Untitled clip"
+
+    first_part = cleaned.split(".", 1)[0].upper()
+    if first_part in RESERVED_WINDOWS_NAMES:
+        cleaned = f"_{cleaned}"
+
+    if len(cleaned) > max_length:
+        cleaned = cleaned[:max_length].rstrip(" .")
+
+    return cleaned or "Untitled clip"
+
+
+def parse_timestamps(raw_text: str) -> list[TimestampEntry]:
+    text = raw_text.strip()
+    if not text:
+        raise TimestampParseError("Paste the timestamp list first.")
+
+    entries: list[TimestampEntry] = []
+    for line in text.splitlines():
+        match = LINE_TIMESTAMP_RE.match(line)
+        if not match:
+            continue
+        start_text = match.group("time")
+        title = normalize_title(match.group("title"))
+        entries.append(TimestampEntry(start_text, parse_timecode(start_text), title))
+
+    if not entries:
+        for match in GLOBAL_TIMESTAMP_RE.finditer(text):
+            start_text = match.group("time")
+            title = normalize_title(match.group("title"))
+            if title:
+                entries.append(TimestampEntry(start_text, parse_timecode(start_text), title))
+
+    if not entries:
+        raise TimestampParseError("I could not find timestamp lines like '00:00:00 - Lesson title'.")
+
+    for index, entry in enumerate(entries):
+        if not entry.title:
+            raise TimestampParseError(f"The timestamp at {entry.start_text} needs a title.")
+        if index > 0 and entry.start_seconds <= entries[index - 1].start_seconds:
+            raise TimestampParseError(
+                f"Timestamps must go forward in time. Check {entry.start_text}."
+            )
+
+    return entries
+
+
+def unique_output_path(folder: Path, filename: str, used_names: set[str], overwrite: bool) -> Path:
+    candidate = folder / filename
+    if overwrite:
+        used_names.add(candidate.name.lower())
+        return candidate
+
+    stem = candidate.stem
+    suffix = candidate.suffix
+    counter = 2
+    while candidate.exists() or candidate.name.lower() in used_names:
+        candidate = folder / f"{stem} ({counter}){suffix}"
+        counter += 1
+    used_names.add(candidate.name.lower())
+    return candidate
+
+
+def build_clip_plan(
+    entries: list[TimestampEntry],
+    output_folder: Path,
+    output_extension: str,
+    overwrite: bool,
+) -> list[ClipPlan]:
+    width = max(2, len(str(len(entries))))
+    used_names: set[str] = set()
+    clips: list[ClipPlan] = []
+
+    for index, entry in enumerate(entries):
+        next_entry = entries[index + 1] if index + 1 < len(entries) else None
+        safe_title = sanitize_filename_part(entry.title)
+        filename = f"{index + 1:0{width}d} - {safe_title}{output_extension}"
+        output_path = unique_output_path(output_folder, filename, used_names, overwrite)
+
+        duration = None
+        end_text = "End of video"
+        if next_entry:
+            duration = next_entry.start_seconds - entry.start_seconds
+            end_text = next_entry.start_text
+            if duration <= 0:
+                raise TimestampParseError(f"Clip after {entry.start_text} has no duration.")
+
+        clips.append(
+            ClipPlan(
+                number=index + 1,
+                start_text=entry.start_text,
+                end_text=end_text,
+                start_seconds=entry.start_seconds,
+                duration_seconds=duration,
+                title=entry.title,
+                output_path=output_path,
+            )
+        )
+
+    return clips
+
+
+def build_ffmpeg_command(input_path: Path, clip: ClipPlan, overwrite: bool) -> list[str]:
+    command = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-stats",
+        "-y" if overwrite else "-n",
+        "-ss",
+        format_timecode(clip.start_seconds),
+        "-i",
+        str(input_path),
+    ]
+    if clip.duration_seconds is not None:
+        command.extend(["-t", format_timecode(clip.duration_seconds)])
+    command.extend(
+        [
+            "-map",
+            "0",
+            "-c",
+            "copy",
+            "-avoid_negative_ts",
+            "make_zero",
+            str(clip.output_path),
+        ]
+    )
+    return command
+
+
+def command_exists(command_name: str) -> bool:
+    return shutil.which(command_name) is not None
+
+
+class VideoSplitterApp(tk.Tk):
+    def __init__(self) -> None:
+        super().__init__()
+        self.title(APP_NAME)
+        self.geometry("1060x760")
+        self.minsize(900, 640)
+
+        self.video_path = tk.StringVar()
+        self.output_folder = tk.StringVar()
+        self.overwrite_existing = tk.BooleanVar(value=False)
+        self.status_text = tk.StringVar(value="Choose a video and paste timestamps to begin.")
+        self.progress_text = tk.StringVar(value="")
+        self.event_queue: queue.Queue[tuple[str, object]] = queue.Queue()
+        self.worker_thread: threading.Thread | None = None
+        self.cancel_requested = False
+        self.current_clips: list[ClipPlan] = []
+
+        self._configure_style()
+        self._build_ui()
+        self.after(120, self._drain_queue)
+
+        if not command_exists("ffmpeg"):
+            messagebox.showwarning(
+                APP_NAME,
+                "FFmpeg was not found in PATH. Install FFmpeg or add it to PATH before splitting.",
+            )
+
+    def _configure_style(self) -> None:
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        self.option_add("*Font", ("Segoe UI", 10))
+        style.configure("TFrame", background="#f7f7f5")
+        style.configure("Panel.TFrame", background="#ffffff")
+        style.configure("TLabel", background="#f7f7f5", foreground="#202020")
+        style.configure("Panel.TLabel", background="#ffffff")
+        style.configure("Title.TLabel", font=("Segoe UI", 18, "bold"), background="#f7f7f5")
+        style.configure("Subtle.TLabel", foreground="#5f6368", background="#f7f7f5")
+        style.configure("Panel.Subtle.TLabel", foreground="#5f6368", background="#ffffff")
+        style.configure("TButton", padding=(12, 7))
+        style.configure("Accent.TButton", padding=(14, 8))
+        style.configure("Danger.TButton", padding=(12, 7))
+        style.configure("Treeview", rowheight=28, font=("Segoe UI", 9))
+        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
+
+    def _build_ui(self) -> None:
+        outer = ttk.Frame(self, padding=18)
+        outer.pack(fill=BOTH, expand=True)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(2, weight=1)
+
+        ttk.Label(outer, text=APP_NAME, style="Title.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(
+            outer,
+            text="Paste session timestamps, select your lesson video, and export cleanly named clips.",
+            style="Subtle.TLabel",
+        ).grid(row=1, column=0, sticky="w", pady=(2, 14))
+
+        main = ttk.PanedWindow(outer, orient=tk.HORIZONTAL)
+        main.grid(row=2, column=0, sticky="nsew")
+
+        left = ttk.Frame(main, style="Panel.TFrame", padding=14)
+        right = ttk.Frame(main, style="Panel.TFrame", padding=14)
+        main.add(left, weight=2)
+        main.add(right, weight=3)
+
+        self._build_left_panel(left)
+        self._build_right_panel(right)
+        self._build_bottom_bar(outer)
+
+    def _build_left_panel(self, parent: ttk.Frame) -> None:
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(6, weight=1)
+
+        ttk.Label(parent, text="Video", style="Panel.TLabel", font=("Segoe UI", 11, "bold")).grid(
+            row=0, column=0, sticky="w"
+        )
+        video_row = ttk.Frame(parent, style="Panel.TFrame")
+        video_row.grid(row=1, column=0, sticky="ew", pady=(8, 14))
+        video_row.columnconfigure(0, weight=1)
+        ttk.Entry(video_row, textvariable=self.video_path).grid(row=0, column=0, sticky="ew")
+        ttk.Button(video_row, text="Choose", command=self.choose_video).grid(
+            row=0, column=1, padx=(8, 0)
+        )
+
+        ttk.Label(
+            parent, text="Output folder", style="Panel.TLabel", font=("Segoe UI", 11, "bold")
+        ).grid(row=2, column=0, sticky="w")
+        output_row = ttk.Frame(parent, style="Panel.TFrame")
+        output_row.grid(row=3, column=0, sticky="ew", pady=(8, 10))
+        output_row.columnconfigure(0, weight=1)
+        ttk.Entry(output_row, textvariable=self.output_folder).grid(row=0, column=0, sticky="ew")
+        ttk.Button(output_row, text="Choose", command=self.choose_output_folder).grid(
+            row=0, column=1, padx=(8, 0)
+        )
+
+        ttk.Checkbutton(
+            parent,
+            text="Overwrite clips with the same names",
+            variable=self.overwrite_existing,
+            command=self.refresh_preview_safely,
+        ).grid(row=4, column=0, sticky="w", pady=(0, 16))
+
+        ttk.Label(
+            parent, text="Session timestamps", style="Panel.TLabel", font=("Segoe UI", 11, "bold")
+        ).grid(row=5, column=0, sticky="w")
+        text_frame = ttk.Frame(parent, style="Panel.TFrame")
+        text_frame.grid(row=6, column=0, sticky="nsew", pady=(8, 12))
+        text_frame.columnconfigure(0, weight=1)
+        text_frame.rowconfigure(0, weight=1)
+
+        self.timestamps_text = tk.Text(
+            text_frame,
+            wrap="word",
+            undo=True,
+            font=("Consolas", 10),
+            relief="solid",
+            borderwidth=1,
+            padx=10,
+            pady=10,
+        )
+        self.timestamps_text.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(text_frame, orient=VERTICAL, command=self.timestamps_text.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.timestamps_text.configure(yscrollcommand=scrollbar.set)
+
+        sample_button_row = ttk.Frame(parent, style="Panel.TFrame")
+        sample_button_row.grid(row=7, column=0, sticky="ew")
+        ttk.Button(sample_button_row, text="Preview Clips", command=self.preview_clips).pack(
+            side=LEFT
+        )
+        ttk.Button(sample_button_row, text="Clear", command=self.clear_timestamps).pack(
+            side=LEFT, padx=(8, 0)
+        )
+
+    def _build_right_panel(self, parent: ttk.Frame) -> None:
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(1, weight=3)
+        parent.rowconfigure(3, weight=2)
+
+        ttk.Label(parent, text="Clip preview", style="Panel.TLabel", font=("Segoe UI", 11, "bold")).grid(
+            row=0, column=0, sticky="w"
+        )
+
+        columns = ("number", "start", "end", "name")
+        self.preview_tree = ttk.Treeview(parent, columns=columns, show="headings", height=12)
+        self.preview_tree.heading("number", text="#")
+        self.preview_tree.heading("start", text="Start")
+        self.preview_tree.heading("end", text="End")
+        self.preview_tree.heading("name", text="Saved as")
+        self.preview_tree.column("number", width=52, anchor="center", stretch=False)
+        self.preview_tree.column("start", width=92, anchor="center", stretch=False)
+        self.preview_tree.column("end", width=110, anchor="center", stretch=False)
+        self.preview_tree.column("name", width=520, anchor="w")
+        self.preview_tree.grid(row=1, column=0, sticky="nsew", pady=(8, 16))
+
+        ttk.Label(parent, text="Progress", style="Panel.TLabel", font=("Segoe UI", 11, "bold")).grid(
+            row=2, column=0, sticky="w"
+        )
+        log_frame = ttk.Frame(parent, style="Panel.TFrame")
+        log_frame.grid(row=3, column=0, sticky="nsew", pady=(8, 0))
+        log_frame.columnconfigure(0, weight=1)
+        log_frame.rowconfigure(0, weight=1)
+
+        self.log_text = tk.Text(
+            log_frame,
+            wrap="word",
+            state="disabled",
+            font=("Consolas", 9),
+            relief="solid",
+            borderwidth=1,
+            padx=10,
+            pady=8,
+        )
+        self.log_text.grid(row=0, column=0, sticky="nsew")
+        log_scroll = ttk.Scrollbar(log_frame, orient=VERTICAL, command=self.log_text.yview)
+        log_scroll.grid(row=0, column=1, sticky="ns")
+        self.log_text.configure(yscrollcommand=log_scroll.set)
+
+    def _build_bottom_bar(self, parent: ttk.Frame) -> None:
+        bottom = ttk.Frame(parent)
+        bottom.grid(row=3, column=0, sticky="ew", pady=(14, 0))
+        bottom.columnconfigure(0, weight=1)
+
+        status_area = ttk.Frame(bottom)
+        status_area.grid(row=0, column=0, sticky="ew")
+        status_area.columnconfigure(0, weight=1)
+        ttk.Label(status_area, textvariable=self.status_text, style="Subtle.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Label(status_area, textvariable=self.progress_text, style="Subtle.TLabel").grid(
+            row=0, column=1, sticky="e"
+        )
+
+        action_area = ttk.Frame(bottom)
+        action_area.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        action_area.columnconfigure(0, weight=1)
+        self.progress_bar = ttk.Progressbar(action_area, mode="determinate", maximum=1)
+        self.progress_bar.grid(row=0, column=0, sticky="ew", padx=(0, 12))
+        self.cancel_button = ttk.Button(
+            action_area, text="Stop After Current Clip", command=self.request_cancel, state="disabled"
+        )
+        self.cancel_button.grid(row=0, column=1, padx=(0, 8))
+        self.start_button = ttk.Button(
+            action_area, text="Start Splitting", style="Accent.TButton", command=self.start_splitting
+        )
+        self.start_button.grid(row=0, column=2)
+
+    def choose_video(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Choose lesson video",
+            filetypes=[
+                ("Video files", "*.mp4 *.mkv *.mov *.webm *.avi *.m4v *.ts"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not path:
+            return
+        self.video_path.set(path)
+        video = Path(path)
+        default_output = video.with_name(f"{video.stem} - split clips")
+        self.output_folder.set(str(default_output))
+        self.refresh_preview_safely()
+
+    def choose_output_folder(self) -> None:
+        initial = self.output_folder.get().strip() or str(Path.home())
+        path = filedialog.askdirectory(title="Choose output folder", initialdir=initial)
+        if not path:
+            return
+        self.output_folder.set(path)
+        self.refresh_preview_safely()
+
+    def clear_timestamps(self) -> None:
+        self.timestamps_text.delete("1.0", END)
+        self.current_clips = []
+        self.preview_tree.delete(*self.preview_tree.get_children())
+        self.status_text.set("Paste a timestamp list to begin.")
+
+    def get_timestamp_text(self) -> str:
+        return self.timestamps_text.get("1.0", END)
+
+    def refresh_preview_safely(self) -> None:
+        try:
+            self.preview_clips(show_success=False)
+        except Exception:
+            pass
+
+    def preview_clips(self, show_success: bool = True) -> list[ClipPlan]:
+        input_path = self._validated_video_path(require_exists=False)
+        output_folder = self._validated_output_folder(require_exists=False)
+        entries = parse_timestamps(self.get_timestamp_text())
+        extension = input_path.suffix or ".mp4"
+        clips = build_clip_plan(
+            entries,
+            output_folder,
+            extension,
+            overwrite=self.overwrite_existing.get(),
+        )
+
+        self.current_clips = clips
+        self.preview_tree.delete(*self.preview_tree.get_children())
+        for clip in clips:
+            self.preview_tree.insert(
+                "",
+                END,
+                values=(clip.number, clip.start_text, clip.end_text, clip.output_path.name),
+            )
+
+        if show_success:
+            self.status_text.set(f"Ready to create {len(clips)} clips.")
+        return clips
+
+    def start_splitting(self) -> None:
+        if self.worker_thread and self.worker_thread.is_alive():
+            return
+
+        try:
+            input_path = self._validated_video_path(require_exists=True)
+            output_folder = self._validated_output_folder(require_exists=False)
+            clips = self.preview_clips(show_success=False)
+        except (TimestampParseError, FileNotFoundError, ValueError) as exc:
+            messagebox.showerror(APP_NAME, str(exc))
+            return
+
+        if not command_exists("ffmpeg"):
+            messagebox.showerror(APP_NAME, "FFmpeg was not found in PATH.")
+            return
+
+        try:
+            output_folder.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            messagebox.showerror(APP_NAME, f"Could not create output folder:\n{exc}")
+            return
+
+        self.cancel_requested = False
+        self._set_running_state(True)
+        self.progress_bar.configure(maximum=len(clips), value=0)
+        self.progress_text.set(f"0 / {len(clips)}")
+        self.status_text.set("Splitting video...")
+        self._clear_log()
+        self._append_log(f"Output folder: {output_folder}")
+        self._append_log("Quality mode: original streams copied without re-encoding.")
+
+        self.worker_thread = threading.Thread(
+            target=self._split_worker,
+            args=(input_path, clips, self.overwrite_existing.get()),
+            daemon=True,
+        )
+        self.worker_thread.start()
+
+    def request_cancel(self) -> None:
+        self.cancel_requested = True
+        self.status_text.set("Will stop after the current clip finishes.")
+        self.cancel_button.configure(state="disabled")
+
+    def _split_worker(self, input_path: Path, clips: list[ClipPlan], overwrite: bool) -> None:
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+        for index, clip in enumerate(clips, start=1):
+            if self.cancel_requested:
+                self.event_queue.put(("cancelled", index - 1))
+                return
+
+            self.event_queue.put(("log", f"Creating {clip.output_path.name}"))
+            command = build_ffmpeg_command(input_path, clip, overwrite)
+            completed = subprocess.run(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                creationflags=creation_flags,
+            )
+
+            if completed.returncode != 0:
+                detail = completed.stderr.strip() or completed.stdout.strip() or "Unknown FFmpeg error."
+                self.event_queue.put(("failed", f"Failed on {clip.output_path.name}\n\n{detail}"))
+                return
+
+            self.event_queue.put(("progress", index))
+            self.event_queue.put(("log", f"Done: {clip.output_path.name}"))
+
+        self.event_queue.put(("finished", len(clips)))
+
+    def _drain_queue(self) -> None:
+        try:
+            while True:
+                event, payload = self.event_queue.get_nowait()
+                if event == "log":
+                    self._append_log(str(payload))
+                elif event == "progress":
+                    current = int(payload)
+                    maximum = int(float(self.progress_bar["maximum"]))
+                    self.progress_bar.configure(value=current)
+                    self.progress_text.set(f"{current} / {maximum}")
+                elif event == "finished":
+                    count = int(payload)
+                    self._set_running_state(False)
+                    self.status_text.set(f"Finished. Created {count} clips.")
+                    self.progress_text.set(f"{count} / {count}")
+                    self._append_log("All clips are ready.")
+                    messagebox.showinfo(APP_NAME, f"Finished creating {count} clips.")
+                elif event == "failed":
+                    self._set_running_state(False)
+                    self.status_text.set("Splitting stopped because FFmpeg reported an error.")
+                    self._append_log(str(payload))
+                    messagebox.showerror(APP_NAME, str(payload))
+                elif event == "cancelled":
+                    count = int(payload)
+                    self._set_running_state(False)
+                    self.status_text.set(f"Stopped. Created {count} clips.")
+                    self._append_log(f"Stopped after creating {count} clips.")
+        except queue.Empty:
+            pass
+        self.after(120, self._drain_queue)
+
+    def _set_running_state(self, running: bool) -> None:
+        self.start_button.configure(state="disabled" if running else "normal")
+        self.cancel_button.configure(state="normal" if running else "disabled")
+
+    def _validated_video_path(self, require_exists: bool) -> Path:
+        value = self.video_path.get().strip()
+        if not value:
+            raise ValueError("Choose the lesson video first.")
+        path = Path(value)
+        if require_exists and not path.exists():
+            raise FileNotFoundError(f"Video file not found:\n{path}")
+        if path.suffix == "":
+            raise ValueError("The video file needs an extension, such as .mp4 or .mkv.")
+        return path
+
+    def _validated_output_folder(self, require_exists: bool) -> Path:
+        value = self.output_folder.get().strip()
+        if not value:
+            raise ValueError("Choose an output folder first.")
+        path = Path(value)
+        if require_exists and not path.exists():
+            raise FileNotFoundError(f"Output folder not found:\n{path}")
+        return path
+
+    def _append_log(self, message: str) -> None:
+        self.log_text.configure(state="normal")
+        self.log_text.insert(END, message + "\n")
+        self.log_text.see(END)
+        self.log_text.configure(state="disabled")
+
+    def _clear_log(self) -> None:
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", END)
+        self.log_text.configure(state="disabled")
+
+
+def run_self_test() -> None:
+    sample = """
+    Session Timestamps :
+    00:00:00 - Session Overview and Introductions
+    00:10:15 - Session Structure and Learning Strategy
+    00:16:00 - Automation Fundamentals and API Concepts
+    03:45:20 - Session Wrap-up and Next Steps.
+    """
+    entries = parse_timestamps(sample)
+    assert len(entries) == 4
+    assert entries[1].start_seconds == 615
+    output = Path("C:/Temp/split clips")
+    clips = build_clip_plan(entries, output, ".mp4", overwrite=False)
+    assert clips[0].duration_seconds == 615
+    assert clips[-1].end_text == "End of video"
+    assert clips[0].output_path.name == "01 - Session Overview and Introductions.mp4"
+    paragraph = "Session Timestamps : 00:00:00 - Welcome 00:07:03 - Importance of Power BI"
+    assert len(parse_timestamps(paragraph)) == 2
+    print("Self-test passed.")
+
+
+def main() -> None:
+    if "--self-test" in sys.argv:
+        run_self_test()
+        return
+    app = VideoSplitterApp()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.pyo
+.Python
+.venv/
+venv/
+env/
+
+# Local exports and generated lesson clips
+split clips/
+*- split clips/
+*.log
