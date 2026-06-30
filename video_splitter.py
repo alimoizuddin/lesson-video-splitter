@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +25,10 @@ GLOBAL_TIMESTAMP_RE = re.compile(
     rf"{TIME_PATTERN}\s*(?:-|\u2013|\u2014|:)\s*(?P<title>.*?)(?=(?:\s+"
     rf"\d{{1,3}}:\d{{1,2}}(?::\d{{1,2}})?(?:[.,]\d{{1,3}})?\s*(?:-|\u2013|\u2014|:))|\Z)",
     re.DOTALL,
+)
+SRT_TIMING_RE = re.compile(
+    r"^\s*(?P<start>\d{1,3}:\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*"
+    r"(?P<end>\d{1,3}:\d{2}:\d{2}[,.]\d{1,3})(?P<settings>.*)$"
 )
 RESERVED_WINDOWS_NAMES = {
     "CON",
@@ -53,7 +58,18 @@ class ClipPlan:
     output_path: Path
 
 
+@dataclass(frozen=True)
+class SubtitleCue:
+    start_seconds: float
+    end_seconds: float
+    lines: tuple[str, ...]
+
+
 class TimestampParseError(ValueError):
+    pass
+
+
+class SubtitleParseError(ValueError):
     pass
 
 
@@ -89,6 +105,36 @@ def format_timecode(seconds: float) -> str:
     if milliseconds:
         return f"{hours:02}:{minutes:02}:{whole_seconds:02}.{milliseconds:03}"
     return f"{hours:02}:{minutes:02}:{whole_seconds:02}"
+
+
+def parse_srt_timecode(time_text: str) -> float:
+    cleaned = time_text.strip().replace(".", ",")
+    pieces = cleaned.split(":")
+    if len(pieces) != 3 or "," not in pieces[2]:
+        raise SubtitleParseError(f"Invalid subtitle timestamp: {time_text}")
+
+    seconds_text, milliseconds_text = pieces[2].split(",", 1)
+    milliseconds_text = (milliseconds_text + "000")[:3]
+    try:
+        hours = int(pieces[0])
+        minutes = int(pieces[1])
+        seconds = int(seconds_text)
+        milliseconds = int(milliseconds_text)
+    except ValueError as exc:
+        raise SubtitleParseError(f"Invalid subtitle timestamp: {time_text}") from exc
+
+    if hours < 0 or minutes < 0 or seconds < 0 or minutes >= 60 or seconds >= 60:
+        raise SubtitleParseError(f"Invalid subtitle timestamp: {time_text}")
+
+    return hours * 3600 + minutes * 60 + seconds + milliseconds / 1000
+
+
+def format_srt_timecode(seconds: float) -> str:
+    total_ms = max(0, int(round(seconds * 1000)))
+    hours, remainder = divmod(total_ms, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    whole_seconds, milliseconds = divmod(remainder, 1000)
+    return f"{hours:02}:{minutes:02}:{whole_seconds:02},{milliseconds:03}"
 
 
 def normalize_title(title: str) -> str:
@@ -150,6 +196,89 @@ def parse_timestamps(raw_text: str) -> list[TimestampEntry]:
     return entries
 
 
+def read_text_with_fallback(path: Path) -> str:
+    for encoding in ("utf-8-sig", "utf-8", "cp1252"):
+        try:
+            return path.read_text(encoding=encoding)
+        except UnicodeDecodeError:
+            continue
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def parse_srt_subtitles(path: Path) -> list[SubtitleCue]:
+    raw_text = read_text_with_fallback(path)
+    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        raise SubtitleParseError("The subtitle file is empty.")
+
+    cues: list[SubtitleCue] = []
+    for block in re.split(r"\n{2,}", normalized):
+        lines = [line.rstrip() for line in block.split("\n") if line.strip()]
+        if not lines:
+            continue
+
+        timing_index = 0
+        if lines[0].strip().isdigit() and len(lines) > 1:
+            timing_index = 1
+
+        timing_match = SRT_TIMING_RE.match(lines[timing_index])
+        if not timing_match:
+            continue
+
+        start_seconds = parse_srt_timecode(timing_match.group("start"))
+        end_seconds = parse_srt_timecode(timing_match.group("end"))
+        subtitle_lines = tuple(lines[timing_index + 1 :])
+
+        if end_seconds <= start_seconds:
+            raise SubtitleParseError(
+                f"Subtitle ending at {timing_match.group('end')} is not after its start time."
+            )
+        if subtitle_lines:
+            cues.append(SubtitleCue(start_seconds, end_seconds, subtitle_lines))
+
+    if not cues:
+        raise SubtitleParseError("I could not find valid SRT subtitle cues in that file.")
+
+    cues.sort(key=lambda cue: cue.start_seconds)
+    return cues
+
+
+def render_srt_for_clip(cues: list[SubtitleCue], clip: ClipPlan) -> str:
+    clip_start = clip.start_seconds
+    clip_end = None
+    if clip.duration_seconds is not None:
+        clip_end = clip.start_seconds + clip.duration_seconds
+
+    rendered_blocks: list[str] = []
+    for cue in cues:
+        if cue.end_seconds <= clip_start:
+            continue
+        if clip_end is not None and cue.start_seconds >= clip_end:
+            continue
+
+        shifted_start = max(0, cue.start_seconds - clip_start)
+        shifted_end = cue.end_seconds - clip_start
+        if clip.duration_seconds is not None:
+            shifted_end = min(clip.duration_seconds, shifted_end)
+
+        if shifted_end <= shifted_start:
+            continue
+
+        rendered_blocks.append(
+            "\n".join(
+                [
+                    str(len(rendered_blocks) + 1),
+                    f"{format_srt_timecode(shifted_start)} --> {format_srt_timecode(shifted_end)}",
+                    *cue.lines,
+                ]
+            )
+        )
+
+    if not rendered_blocks:
+        return ""
+    return "\n\n".join(rendered_blocks) + "\n"
+
+
 def unique_output_path(folder: Path, filename: str, used_names: set[str], overwrite: bool) -> Path:
     candidate = folder / filename
     if overwrite:
@@ -205,7 +334,18 @@ def build_clip_plan(
     return clips
 
 
-def build_ffmpeg_command(input_path: Path, clip: ClipPlan, overwrite: bool) -> list[str]:
+def subtitle_codec_for_output(output_path: Path) -> str:
+    if output_path.suffix.lower() in {".mp4", ".m4v", ".mov"}:
+        return "mov_text"
+    return "copy"
+
+
+def build_ffmpeg_command(
+    input_path: Path,
+    clip: ClipPlan,
+    overwrite: bool,
+    subtitle_input_path: Path | None = None,
+) -> list[str]:
     command = [
         "ffmpeg",
         "-hide_banner",
@@ -218,19 +358,32 @@ def build_ffmpeg_command(input_path: Path, clip: ClipPlan, overwrite: bool) -> l
         "-i",
         str(input_path),
     ]
+    if subtitle_input_path:
+        command.extend(["-i", str(subtitle_input_path)])
     if clip.duration_seconds is not None:
         command.extend(["-t", format_timecode(clip.duration_seconds)])
-    command.extend(
-        [
-            "-map",
-            "0",
-            "-c",
-            "copy",
-            "-avoid_negative_ts",
-            "make_zero",
-            str(clip.output_path),
-        ]
-    )
+    if subtitle_input_path:
+        command.extend(
+            [
+                "-map",
+                "0",
+                "-map",
+                "-0:s?",
+                "-map",
+                "1:0",
+                "-c",
+                "copy",
+                "-c:s",
+                subtitle_codec_for_output(clip.output_path),
+                "-metadata:s:s:0",
+                "language=eng",
+                "-disposition:s:0",
+                "default",
+            ]
+        )
+    else:
+        command.extend(["-map", "0", "-c", "copy"])
+    command.extend(["-avoid_negative_ts", "make_zero", str(clip.output_path)])
     return command
 
 
@@ -247,6 +400,7 @@ class VideoSplitterApp(tk.Tk):
 
         self.video_path = tk.StringVar()
         self.output_folder = tk.StringVar()
+        self.subtitle_path = tk.StringVar()
         self.overwrite_existing = tk.BooleanVar(value=False)
         self.status_text = tk.StringVar(value="Choose a video and paste timestamps to begin.")
         self.progress_text = tk.StringVar(value="")
@@ -312,7 +466,7 @@ class VideoSplitterApp(tk.Tk):
 
     def _build_left_panel(self, parent: ttk.Frame) -> None:
         parent.columnconfigure(0, weight=1)
-        parent.rowconfigure(6, weight=1)
+        parent.rowconfigure(8, weight=1)
 
         ttk.Label(parent, text="Video", style="Panel.TLabel", font=("Segoe UI", 11, "bold")).grid(
             row=0, column=0, sticky="w"
@@ -336,18 +490,35 @@ class VideoSplitterApp(tk.Tk):
             row=0, column=1, padx=(8, 0)
         )
 
+        ttk.Label(
+            parent,
+            text="Subtitles (optional)",
+            style="Panel.TLabel",
+            font=("Segoe UI", 11, "bold"),
+        ).grid(row=4, column=0, sticky="w")
+        subtitle_row = ttk.Frame(parent, style="Panel.TFrame")
+        subtitle_row.grid(row=5, column=0, sticky="ew", pady=(8, 10))
+        subtitle_row.columnconfigure(0, weight=1)
+        ttk.Entry(subtitle_row, textvariable=self.subtitle_path).grid(row=0, column=0, sticky="ew")
+        ttk.Button(subtitle_row, text="Choose", command=self.choose_subtitles).grid(
+            row=0, column=1, padx=(8, 0)
+        )
+        ttk.Button(subtitle_row, text="Clear", command=self.clear_subtitles).grid(
+            row=0, column=2, padx=(8, 0)
+        )
+
         ttk.Checkbutton(
             parent,
             text="Overwrite clips with the same names",
             variable=self.overwrite_existing,
             command=self.refresh_preview_safely,
-        ).grid(row=4, column=0, sticky="w", pady=(0, 16))
+        ).grid(row=6, column=0, sticky="w", pady=(0, 16))
 
         ttk.Label(
             parent, text="Session timestamps", style="Panel.TLabel", font=("Segoe UI", 11, "bold")
-        ).grid(row=5, column=0, sticky="w")
+        ).grid(row=7, column=0, sticky="w")
         text_frame = ttk.Frame(parent, style="Panel.TFrame")
-        text_frame.grid(row=6, column=0, sticky="nsew", pady=(8, 12))
+        text_frame.grid(row=8, column=0, sticky="nsew", pady=(8, 12))
         text_frame.columnconfigure(0, weight=1)
         text_frame.rowconfigure(0, weight=1)
 
@@ -367,7 +538,7 @@ class VideoSplitterApp(tk.Tk):
         self.timestamps_text.configure(yscrollcommand=scrollbar.set)
 
         sample_button_row = ttk.Frame(parent, style="Panel.TFrame")
-        sample_button_row.grid(row=7, column=0, sticky="ew")
+        sample_button_row.grid(row=9, column=0, sticky="ew")
         ttk.Button(sample_button_row, text="Preview Clips", command=self.preview_clips).pack(
             side=LEFT
         )
@@ -472,6 +643,23 @@ class VideoSplitterApp(tk.Tk):
         self.output_folder.set(path)
         self.refresh_preview_safely()
 
+    def choose_subtitles(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Choose subtitles",
+            filetypes=[
+                ("SubRip subtitles", "*.srt"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not path:
+            return
+        self.subtitle_path.set(path)
+        self.refresh_preview_safely()
+
+    def clear_subtitles(self) -> None:
+        self.subtitle_path.set("")
+        self.status_text.set("Subtitles cleared. Clips will export without added subtitle tracks.")
+
     def clear_timestamps(self) -> None:
         self.timestamps_text.delete("1.0", END)
         self.current_clips = []
@@ -509,7 +697,8 @@ class VideoSplitterApp(tk.Tk):
             )
 
         if show_success:
-            self.status_text.set(f"Ready to create {len(clips)} clips.")
+            subtitle_note = " with embedded subtitles" if self.subtitle_path.get().strip() else ""
+            self.status_text.set(f"Ready to create {len(clips)} clips{subtitle_note}.")
         return clips
 
     def start_splitting(self) -> None:
@@ -519,8 +708,10 @@ class VideoSplitterApp(tk.Tk):
         try:
             input_path = self._validated_video_path(require_exists=True)
             output_folder = self._validated_output_folder(require_exists=False)
+            subtitle_path = self._validated_subtitle_path(require_exists=True)
+            subtitle_cues = parse_srt_subtitles(subtitle_path) if subtitle_path else None
             clips = self.preview_clips(show_success=False)
-        except (TimestampParseError, FileNotFoundError, ValueError) as exc:
+        except (TimestampParseError, SubtitleParseError, FileNotFoundError, ValueError) as exc:
             messagebox.showerror(APP_NAME, str(exc))
             return
 
@@ -542,10 +733,14 @@ class VideoSplitterApp(tk.Tk):
         self._clear_log()
         self._append_log(f"Output folder: {output_folder}")
         self._append_log("Quality mode: original streams copied without re-encoding.")
+        if subtitle_cues:
+            self._append_log(f"Subtitles: embedding {len(subtitle_cues)} cues from {subtitle_path.name}.")
+        else:
+            self._append_log("Subtitles: none selected.")
 
         self.worker_thread = threading.Thread(
             target=self._split_worker,
-            args=(input_path, clips, self.overwrite_existing.get()),
+            args=(input_path, clips, self.overwrite_existing.get(), subtitle_cues),
             daemon=True,
         )
         self.worker_thread.start()
@@ -555,31 +750,47 @@ class VideoSplitterApp(tk.Tk):
         self.status_text.set("Will stop after the current clip finishes.")
         self.cancel_button.configure(state="disabled")
 
-    def _split_worker(self, input_path: Path, clips: list[ClipPlan], overwrite: bool) -> None:
+    def _split_worker(
+        self,
+        input_path: Path,
+        clips: list[ClipPlan],
+        overwrite: bool,
+        subtitle_cues: list[SubtitleCue] | None,
+    ) -> None:
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-        for index, clip in enumerate(clips, start=1):
-            if self.cancel_requested:
-                self.event_queue.put(("cancelled", index - 1))
-                return
+        with tempfile.TemporaryDirectory(prefix="lesson_splitter_subtitles_") as temp_folder:
+            temp_path = Path(temp_folder)
 
-            self.event_queue.put(("log", f"Creating {clip.output_path.name}"))
-            command = build_ffmpeg_command(input_path, clip, overwrite)
-            completed = subprocess.run(
-                command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                creationflags=creation_flags,
-            )
+            for index, clip in enumerate(clips, start=1):
+                if self.cancel_requested:
+                    self.event_queue.put(("cancelled", index - 1))
+                    return
 
-            if completed.returncode != 0:
-                detail = completed.stderr.strip() or completed.stdout.strip() or "Unknown FFmpeg error."
-                self.event_queue.put(("failed", f"Failed on {clip.output_path.name}\n\n{detail}"))
-                return
+                subtitle_input_path = None
+                if subtitle_cues:
+                    subtitle_text = render_srt_for_clip(subtitle_cues, clip)
+                    if subtitle_text:
+                        subtitle_input_path = temp_path / f"clip_{index:04}.srt"
+                        subtitle_input_path.write_text(subtitle_text, encoding="utf-8")
 
-            self.event_queue.put(("progress", index))
-            self.event_queue.put(("log", f"Done: {clip.output_path.name}"))
+                self.event_queue.put(("log", f"Creating {clip.output_path.name}"))
+                command = build_ffmpeg_command(input_path, clip, overwrite, subtitle_input_path)
+                completed = subprocess.run(
+                    command,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    creationflags=creation_flags,
+                )
+
+                if completed.returncode != 0:
+                    detail = completed.stderr.strip() or completed.stdout.strip() or "Unknown FFmpeg error."
+                    self.event_queue.put(("failed", f"Failed on {clip.output_path.name}\n\n{detail}"))
+                    return
+
+                self.event_queue.put(("progress", index))
+                self.event_queue.put(("log", f"Done: {clip.output_path.name}"))
 
         self.event_queue.put(("finished", len(clips)))
 
@@ -639,6 +850,17 @@ class VideoSplitterApp(tk.Tk):
             raise FileNotFoundError(f"Output folder not found:\n{path}")
         return path
 
+    def _validated_subtitle_path(self, require_exists: bool) -> Path | None:
+        value = self.subtitle_path.get().strip()
+        if not value:
+            return None
+        path = Path(value)
+        if require_exists and not path.exists():
+            raise FileNotFoundError(f"Subtitle file not found:\n{path}")
+        if path.suffix.lower() != ".srt":
+            raise ValueError("Only .srt subtitle files are supported right now.")
+        return path
+
     def _append_log(self, message: str) -> None:
         self.log_text.configure(state="normal")
         self.log_text.insert(END, message + "\n")
@@ -669,6 +891,45 @@ def run_self_test() -> None:
     assert clips[0].output_path.name == "01 - Session Overview and Introductions.mp4"
     paragraph = "Session Timestamps : 00:00:00 - Welcome 00:07:03 - Importance of Power BI"
     assert len(parse_timestamps(paragraph)) == 2
+
+    with tempfile.TemporaryDirectory(prefix="lesson_splitter_test_") as temp_folder:
+        subtitle_file = Path(temp_folder) / "lesson.srt"
+        subtitle_file.write_text(
+            "\n".join(
+                [
+                    "1",
+                    "00:00:01,000 --> 00:00:03,000",
+                    "Opening subtitle",
+                    "",
+                    "2",
+                    "00:00:03,500 --> 00:00:05,000",
+                    "Middle subtitle",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        subtitle_cues = parse_srt_subtitles(subtitle_file)
+        short_clips = build_clip_plan(
+            [
+                TimestampEntry("00:00:00", 0, "Opening"),
+                TimestampEntry("00:00:02", 2, "Middle"),
+            ],
+            Path(temp_folder),
+            ".mp4",
+            overwrite=True,
+        )
+        rendered = render_srt_for_clip(subtitle_cues, short_clips[1])
+        assert "00:00:00,000 --> 00:00:01,000" in rendered
+        assert "00:00:01,500 --> 00:00:03,000" in rendered
+        command = build_ffmpeg_command(
+            Path(temp_folder) / "lesson.mp4",
+            short_clips[0],
+            overwrite=True,
+            subtitle_input_path=subtitle_file,
+        )
+        assert "-c:s" in command
+        assert "mov_text" in command
     print("Self-test passed.")
 
 
