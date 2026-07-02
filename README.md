@@ -27,6 +27,18 @@ This tool splits one long lesson video into bite-sized clips from a pasted times
 
 The first timestamp starts the first clip. Each next timestamp becomes the end of the previous clip. The final clip runs to the end of the video.
 
+## Timestamp formats
+
+You can paste timestamps in multiple formats:
+
+```text
+00:10:15 - Session Structure
+119:56 - Deep Topic
+119 minutes 56 seconds - Deep Topic
+119 min - Deep Topic
+1h 59m 56s - Deep Topic
+```
+
 ## Quality
 
 The app uses FFmpeg stream copy mode, so video and audio are copied without re-encoding. That preserves the original quality and is much faster than rendering the video again.

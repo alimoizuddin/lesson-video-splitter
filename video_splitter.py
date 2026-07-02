@@ -17,14 +17,30 @@ from tkinter import ttk
 
 APP_NAME = "Lesson Video Splitter"
 INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
-TIME_PATTERN = r"(?P<time>\d{1,3}:\d{1,2}:\d{1,2}(?:[.,]\d{1,3})?|\d{1,3}:\d{1,2}(?:[.,]\d{1,3})?)"
+COLON_TIME_PATTERN = r"\d{1,3}:\d{1,2}:\d{1,2}(?:[.,]\d{1,3})?|\d{1,5}:\d{1,2}(?:[.,]\d{1,3})?"
+NATURAL_TIME_COMPONENT_PATTERN = (
+    r"\d+(?:[.,]\d+)?\s*"
+    r"(?:hours?|hrs?|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)(?![A-Za-z])"
+)
+NATURAL_TIME_PATTERN = (
+    rf"{NATURAL_TIME_COMPONENT_PATTERN}"
+    rf"(?:\s*(?:and\s+)?{NATURAL_TIME_COMPONENT_PATTERN})*"
+)
+TIME_MATCH_PATTERN = rf"(?:{COLON_TIME_PATTERN}|{NATURAL_TIME_PATTERN})"
+TIME_PATTERN = rf"(?P<time>{TIME_MATCH_PATTERN})"
 LINE_TIMESTAMP_RE = re.compile(
-    rf"^\s*{TIME_PATTERN}\s*(?:-|\u2013|\u2014|:)\s*(?P<title>.+?)\s*$"
+    rf"^\s*{TIME_PATTERN}\s*(?:-|\u2013|\u2014|:)\s*(?P<title>.+?)\s*$",
+    re.IGNORECASE,
 )
 GLOBAL_TIMESTAMP_RE = re.compile(
     rf"{TIME_PATTERN}\s*(?:-|\u2013|\u2014|:)\s*(?P<title>.*?)(?=(?:\s+"
-    rf"\d{{1,3}}:\d{{1,2}}(?::\d{{1,2}})?(?:[.,]\d{{1,3}})?\s*(?:-|\u2013|\u2014|:))|\Z)",
-    re.DOTALL,
+    rf"{TIME_MATCH_PATTERN}\s*(?:-|\u2013|\u2014|:))|\Z)",
+    re.DOTALL | re.IGNORECASE,
+)
+NATURAL_TIME_COMPONENT_RE = re.compile(
+    r"(?P<value>\d+(?:[.,]\d+)?)\s*"
+    r"(?P<unit>hours?|hrs?|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)(?![A-Za-z])",
+    re.IGNORECASE,
 )
 SRT_TIMING_RE = re.compile(
     r"^\s*(?P<start>\d{1,3}:\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*"
@@ -75,26 +91,75 @@ class SubtitleParseError(ValueError):
 
 def parse_timecode(time_text: str) -> float:
     cleaned = time_text.strip().replace(",", ".")
+    if ":" not in cleaned:
+        return parse_natural_timecode(cleaned)
+
     pieces = cleaned.split(":")
     if len(pieces) == 3:
-        hours_text, minutes_text, seconds_text = pieces
+        try:
+            hours = int(pieces[0])
+            minutes = int(pieces[1])
+            seconds = float(pieces[2])
+        except ValueError as exc:
+            raise TimestampParseError(f"Invalid timestamp: {time_text}") from exc
+
+        if hours < 0 or minutes < 0 or seconds < 0 or minutes >= 60 or seconds >= 60:
+            raise TimestampParseError(f"Invalid timestamp: {time_text}")
+
+        return hours * 3600 + minutes * 60 + seconds
+
     elif len(pieces) == 2:
-        hours_text = "0"
-        minutes_text, seconds_text = pieces
+        try:
+            minutes = int(pieces[0])
+            seconds = float(pieces[1])
+        except ValueError as exc:
+            raise TimestampParseError(f"Invalid timestamp: {time_text}") from exc
+
+        if minutes < 0 or seconds < 0 or seconds >= 60:
+            raise TimestampParseError(f"Invalid timestamp: {time_text}")
+
+        return minutes * 60 + seconds
     else:
         raise TimestampParseError(f"Invalid timestamp: {time_text}")
 
-    try:
-        hours = int(hours_text)
-        minutes = int(minutes_text)
-        seconds = float(seconds_text)
-    except ValueError as exc:
-        raise TimestampParseError(f"Invalid timestamp: {time_text}") from exc
 
-    if hours < 0 or minutes < 0 or seconds < 0 or minutes >= 60 or seconds >= 60:
+def parse_natural_timecode(time_text: str) -> float:
+    cleaned = re.sub(r"\band\b", " ", time_text.strip().lower().replace(",", "."), flags=re.I)
+    matches = list(NATURAL_TIME_COMPONENT_RE.finditer(cleaned))
+    if not matches:
         raise TimestampParseError(f"Invalid timestamp: {time_text}")
 
-    return hours * 3600 + minutes * 60 + seconds
+    leftover = NATURAL_TIME_COMPONENT_RE.sub(" ", cleaned)
+    leftover = re.sub(r"\s+", "", leftover)
+    if leftover:
+        raise TimestampParseError(f"Invalid timestamp: {time_text}")
+
+    total_seconds = 0.0
+    seen_units: set[str] = set()
+    for match in matches:
+        value = float(match.group("value"))
+        unit = match.group("unit").lower()
+        if value < 0:
+            raise TimestampParseError(f"Invalid timestamp: {time_text}")
+
+        if unit.startswith(("h", "hr")):
+            normalized_unit = "hours"
+            multiplier = 3600
+        elif unit.startswith("m"):
+            normalized_unit = "minutes"
+            multiplier = 60
+        elif unit.startswith("s"):
+            normalized_unit = "seconds"
+            multiplier = 1
+        else:
+            raise TimestampParseError(f"Invalid timestamp: {time_text}")
+
+        if normalized_unit in seen_units:
+            raise TimestampParseError(f"Invalid timestamp: {time_text}")
+        seen_units.add(normalized_unit)
+        total_seconds += value * multiplier
+
+    return total_seconds
 
 
 def format_timecode(seconds: float) -> str:
@@ -183,7 +248,10 @@ def parse_timestamps(raw_text: str) -> list[TimestampEntry]:
                 entries.append(TimestampEntry(start_text, parse_timecode(start_text), title))
 
     if not entries:
-        raise TimestampParseError("I could not find timestamp lines like '00:00:00 - Lesson title'.")
+        raise TimestampParseError(
+            "I could not find timestamp lines like '00:00:00 - Lesson title' "
+            "or '119 minutes 56 seconds - Lesson title'."
+        )
 
     for index, entry in enumerate(entries):
         if not entry.title:
@@ -891,6 +959,26 @@ def run_self_test() -> None:
     assert clips[0].output_path.name == "01 - Session Overview and Introductions.mp4"
     paragraph = "Session Timestamps : 00:00:00 - Welcome 00:07:03 - Importance of Power BI"
     assert len(parse_timestamps(paragraph)) == 2
+    assert parse_timecode("119:56") == 7196
+    assert parse_timecode("119 minutes 56 seconds") == 7196
+    assert parse_timecode("119 min") == 7140
+    assert parse_timecode("1h 59m 56s") == 7196
+    assert parse_timecode("1 hour and 59 minutes and 56 seconds") == 7196
+
+    mixed_entries = parse_timestamps(
+        """
+        0 minutes - Welcome
+        119 minutes 56 seconds - Deep Topic
+        2h 05m - Wrap-up
+        """
+    )
+    assert [entry.start_seconds for entry in mixed_entries] == [0, 7196, 7500]
+    mixed_paragraph = (
+        "Session Timestamps : 0 min - Welcome "
+        "119 minutes 56 seconds - Deep Topic "
+        "2h 05m - Wrap-up"
+    )
+    assert len(parse_timestamps(mixed_paragraph)) == 3
 
     with tempfile.TemporaryDirectory(prefix="lesson_splitter_test_") as temp_folder:
         subtitle_file = Path(temp_folder) / "lesson.srt"
